@@ -38,7 +38,8 @@ jobs:
     # workflow_run 连失败的那次也会报 completed，别拿一次没发成的版去同步。
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # v1.6.109 的 13 个附件上传超过了 30 分钟，任务被取消后剩余附件一直缺失。
+    timeout-minutes: 90
     steps:
       # SSH key 管的是 git，建 release、传附件走的是 REST API，要的是另一个凭据。
       # 缺 token 时只降级掉 release 那一半，git 照搬——但要说出来，否则「Gitee 上
