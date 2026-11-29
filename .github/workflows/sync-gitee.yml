@@ -72,7 +72,7 @@ jobs:
       - id: try1
         name: 镜像到 Gitee
         continue-on-error: true
-        uses: farfarfun-action/mirror-repo@v1.3.0
+        uses: farfarfun-action/mirror-repo@v1.3.1
         with:
           src: github/${{ github.repository_owner }}
           dst: gitee/${{ github.repository_owner }}
@@ -85,7 +85,7 @@ jobs:
 
       - name: 镜像到 Gitee（再来一次）
         if: steps.try1.outcome == 'failure'
-        uses: farfarfun-action/mirror-repo@v1.3.0
+        uses: farfarfun-action/mirror-repo@v1.3.1
         with:
           src: github/${{ github.repository_owner }}
           dst: gitee/${{ github.repository_owner }}
