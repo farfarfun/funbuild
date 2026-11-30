@@ -41,7 +41,7 @@ funbuild 服务于 [farfarfun](https://github.com/farfarfun) 的发版约定，�
 - 判定为「本组织仓库」时（remote 指向该组织，或仓库名以 `fun` / `nlt` / `note` 开头），
   会往 `pyproject.toml` 里补该组织的 `authors` / `maintainers` / `urls`，并在构建阶段
   跑一次 `uvx ruff format`。
-- Flutter 项目的默认发布步骤调 `funpub upload` 到一个固定的私有仓库名。
+- Flutter 项目的默认发布步骤通过内置 `funpub-core` 上传到一个固定的私有仓库名（`funpackage`）。
 
 所以它拿来直接发别人的包未必合适。各阶段的命令可以在 `package.json` / `pubspec.yaml`
 的 `funbuild` 字段里覆盖，详见仓库根目录的 README。

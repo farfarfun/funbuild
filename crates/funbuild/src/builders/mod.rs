@@ -109,6 +109,13 @@ pub trait Builder {
         Ok(Vec::new())
     }
 
+    /// 执行发布阶段。默认把 `cmd_publish()` 交给 shell 执行；
+    /// 直接走 Rust 发布引擎的构建类型（如 `FlutterBuild` 直调 `funpub-core`）可覆盖此方法。
+    fn publish(&self) -> Result<()> {
+        let commands = self.cmd_publish()?;
+        shell::run_checked(&commands, self.ctx().cwd())
+    }
+
     fn cmd_install(&self) -> Result<Vec<String>> {
         Ok(vec!["pip install dist/*.whl --force-reinstall".to_string()])
     }
@@ -243,12 +250,15 @@ pub trait Builder {
         // 必须在构建之前：改的是依赖下界，要进这一次的 wheel metadata 才有意义
         self.sync_latest_dependencies()?;
 
-        let mut commands = self.cmd_delete()?;
-        commands.extend(self.cmd_build()?);
-        commands.extend(self.cmd_install()?);
-        commands.extend(self.cmd_publish()?);
-        commands.extend(self.cmd_delete()?);
-        shell::run_checked(&commands, self.ctx().cwd())?;
+        let mut pre_publish = self.cmd_delete()?;
+        pre_publish.extend(self.cmd_build()?);
+        pre_publish.extend(self.cmd_install()?);
+        shell::run_checked(&pre_publish, self.ctx().cwd())?;
+
+        self.publish()?;
+
+        let post_delete = self.cmd_delete()?;
+        shell::run_checked(&post_delete, self.ctx().cwd())?;
 
         self.push(message, 20)?;
         self.tags()?;

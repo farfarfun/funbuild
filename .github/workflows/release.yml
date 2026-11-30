@@ -85,8 +85,8 @@ jobs:
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
           # musl 全静态：.deb 不写库依赖、Homebrew 的 Linux 瓶子、以及推荐给老发行版的
-          # tarball 都用它。funbuild 的依赖树是纯 Rust（没有 OpenSSL 之类），所以静态
-          # 构建不需要额外的 C 工具链。
+          # tarball 都用它。由于内置了 funpub-core（含 rustls / funsecret-core bundled SQLite），
+          # musl 目标构建需要安装 musl-tools。
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-musl
             tarball: "yes"
@@ -101,6 +101,10 @@ jobs:
             tarball: "yes"
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install musl toolchain
+        if: contains(matrix.platform.target, 'musl')
+        run: sudo apt-get update -y && sudo apt-get install -y musl-tools
 
       - uses: dtolnay/rust-toolchain@stable
         with:

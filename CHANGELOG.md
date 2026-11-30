@@ -6,6 +6,11 @@
 - 发布范围限定为 `.gitmodules` 登记的 `apps/<name>` 直接子模块；未知名称和损坏配置会报错，没有待发布应用时不递增版本、不提交或打标签。
 - 实际发布在拉取后重新读取共享版本和配置；输出成功、失败、未执行及跳过的应用，区分应用失败与工作区最终推送或打标签失败。
 
+## [1.6.110]
+
+- Flutter 项目默认发布改为进程内直接调用 `funpub-core`（不再依赖外部 `funpub` CLI 命令），凭据仍由 `funsecret` 管理；`pubspec.yaml` 自定义 `funbuild.publish` 行为保持不变。
+- `release.yml` 为 musl 静态构建补充 `musl-tools`。
+
 ## [1.6.109]
 
 - 独立 pnpm 项目支持在 `package.json` 的 `funbuild.latest-packages` 中只配置包名；构建前或运行 `funbuild latest-deps` 时自动更新依赖声明和锁文件，支持子包及 Python + 前端混合项目。包管理器识别补齐顶层 `packageManager` 字段。

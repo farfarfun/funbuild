@@ -25,6 +25,7 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 env_logger.workspace = true
+funpub-core.workspace = true
 log.workspace = true
 regex.workspace = true
 rust-ini.workspace = true

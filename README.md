@@ -87,7 +87,7 @@ funbuild build --apps backend,frontend --version 1.0.1
 | --- | --- |
 | 构建 | `flutter pub get` + `flutter build apk --release` + `flutter build web --release` |
 | 安装 | 无（本地一般没有可安装的产物形态） |
-| 发布 | 经 [`funpub`](https://pypi.org/project/funpub/) 上传到私有通用仓库（`--repo-name funpackage`）：apk 直传，web 产物先打包成 zip 再传，远端路径为 `flutter/{pubspec name}/apk` 与 `flutter/{pubspec name}/web` |
+| 发布 | 进程内直调 [`funpub-core`](https://crates.io/crates/funpub-core) 上传到私有通用仓库（`repo_name = funpackage`）：apk 直传，web 产物先打包成 zip 再传，远端路径为 `flutter/{pubspec name}/apk` 与 `flutter/{pubspec name}/web` |
 | 清理 | `flutter clean` |
 
 可在 `pubspec.yaml` 中加一段 `funbuild:` 来覆盖任意阶段（字符串或字符串数组均可，数组会依次执行）：
@@ -100,7 +100,7 @@ funbuild:
   cleanDirs: [build, .dart_tool]
 ```
 
-> 默认发布走 `funpub upload`，仓库固定为 `funpackage`（阿里云 Packages generic 仓库）；账号、地址等凭据不经 funbuild 之手，需提前用 `funsecret write ... funpub aliyun generic funpackage ...` 配置好，`funbuild` 只负责拼装 `funpub upload` 命令，不接触任何凭据。如果你的团队使用别的制品仓库（自建 Nexus 等）或需要不同的 `repo-name`，在 `funbuild.publish` 里写你自己的上传命令即可完全接管这一步，同样能接入 `funbuild build` 的完整流水线。
+> 默认发布在进程内直接调用 `funpub-core`（无需额外安装 `funpub` 命令行），仓库固定为 `funpackage`（阿里云 Packages generic 仓库）；账号、地址等凭据仍由 `funpub-core` 通过 `funsecret` 读取，需提前用 `funsecret write ... funpub aliyun generic funpackage ...` 配置好。如果你的团队使用别的制品仓库（自建 Nexus 等）或需要不同的 `repo-name`，在 `funbuild.publish` 里写你自己的上传命令即可完全接管这一步，同样能接入 `funbuild build` 的完整流水线。
 
 ### 纯 Rust 项目 (`CargoBuild`)
 
@@ -130,7 +130,7 @@ funbuild:
 - Git（版本管理与标签推送）
 - 可选：`aicommits`（`npm install -g aicommits`，需 4.x）。只有在**不传** `message` 时才会调用它生成提交信息；没装或调用失败则回退到默认信息 `chore: 更新项目文件`。显式传了 `message` 就直接用该值，不走 aicommits。不影响流程。无需额外配置：funbuild 调用时自带 `--type conventional` 和类型表约束，不依赖 `~/.aicommits` 里的 `type`（它默认是 `plain`，只输出纯描述）。描述语种不管，仍听你自己的 `locale`。
 - Flutter 项目需要本机装好 `flutter` 命令并加入 `PATH`；`funbuild` 本身只负责拼装 `flutter` 命令并不校验其可用性。
-- Flutter 项目的默认发布步骤需要安装 [`funpub`](https://pypi.org/project/funpub/)（`pip install funpub`），并提前用 `funsecret` 配置好 `funpackage` 仓库的凭据，否则 `funpub upload` 会失败。
+- Flutter 项目的默认发布步骤已内置 [`funpub-core`](https://crates.io/crates/funpub-core)（无需单独安装 `funpub` 命令），只需提前用 `funsecret` 配置好 `funpackage` 仓库的凭据。
 
 ## 安装
 

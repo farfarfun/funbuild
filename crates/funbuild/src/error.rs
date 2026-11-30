@@ -27,6 +27,9 @@ pub enum Error {
     #[error("{0}")]
     LatestDependency(String),
 
+    #[error("制品发布失败: {0}")]
+    Publish(String),
+
     #[error("无法读取 {path}: {source}")]
     Read {
         path: PathBuf,
@@ -65,6 +68,10 @@ impl Error {
 
     pub(crate) fn latest_dependency(message: impl Into<String>) -> Self {
         Error::LatestDependency(message.into())
+    }
+
+    pub(crate) fn publish(message: impl Into<String>) -> Self {
+        Error::Publish(message.into())
     }
 
     pub fn invalid(message: impl Into<String>) -> Self {

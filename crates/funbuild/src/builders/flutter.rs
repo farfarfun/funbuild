@@ -1,14 +1,17 @@
 use std::path::Path;
 
+use funpub_core::{create_publisher, ChannelConfig, Publisher, UploadOptions};
 use serde_norway::Value;
 
 use crate::builders::{Builder, RepoContext};
-use crate::error::{self, Result};
+use crate::error::{self, Error, Result};
 use crate::manifest::{pubspec, sync};
 use crate::shell;
 use crate::util::safe_clean_dir;
 
-/// funpub 上传到的私有通用仓库名；凭据由使用方用 funsecret 预先配置，这里不经手。
+/// funpub-core 默认发布渠道与私有通用仓库名；凭据由使用方用 funsecret 预先配置，
+/// 经 funpub-core 内部的 funsecret-core 直接读取。
+const FUNPUB_CHANNEL: &str = "aliyun";
 const FUNPUB_REPO_NAME: &str = "funpackage";
 
 const APK_PATH: &str = "build/app/outputs/flutter-apk/app-release.apk";
@@ -100,6 +103,61 @@ impl FlutterBuild {
         }
         Vec::new()
     }
+
+    fn zip_web_command() -> String {
+        let zip_name = Path::new(WEB_ZIP).file_name().unwrap().to_string_lossy();
+        let zip_from_web_dir = format!("../{zip_name}");
+        format!(
+            "(cd {} && zip -rq {} .)",
+            shell::quote(WEB_DIR),
+            shell::quote(&zip_from_web_dir)
+        )
+    }
+
+    fn publish_artifacts_with(&self, publisher: &dyn Publisher) -> Result<()> {
+        let version = self
+            .ctx
+            .version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| Error::publish("未确定 Flutter 发布版本号"))?;
+
+        let name = &self.pubspec_name;
+        let uploads = [
+            (
+                self.ctx.repo_path.join(APK_PATH),
+                format!("flutter/{name}/apk"),
+            ),
+            (
+                self.ctx.repo_path.join(WEB_ZIP),
+                format!("flutter/{name}/web"),
+            ),
+        ];
+        let options = UploadOptions::default();
+
+        for (local_path, remote_path) in &uploads {
+            if !local_path.is_file() {
+                return Err(Error::publish(format!(
+                    "待上传产物不存在: {}",
+                    local_path.display()
+                )));
+            }
+            let result = publisher
+                .upload_file(local_path, remote_path, version, &options)
+                .map_err(|err| {
+                    Error::publish(format!(
+                        "上传 {} 到 {remote_path}@{version} 失败: {err}",
+                        local_path.display()
+                    ))
+                })?;
+            match result.url.as_deref() {
+                Some(url) if !url.is_empty() => log::info!("funpub 上传成功: {url}"),
+                _ => log::info!("funpub 上传成功: {remote_path}@{version}"),
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Builder for FlutterBuild {
@@ -151,31 +209,36 @@ impl Builder for FlutterBuild {
         Ok(as_command_list(self.cfg_field("install")).unwrap_or_default())
     }
 
-    /// 默认经 funpub 上传到私有通用仓库。apk 单文件直传；web 产物是目录，先在子 shell
-    /// 里打包成 zip 再传，避免 cd 通过 ` && ` 泄漏到后续命令。
+    /// 配置了自定义 `funbuild.publish` 时返回对应命令；默认发布改由 [`Self::publish`]
+    /// 在进程内直调 `funpub-core`，不再依赖外部 `funpub` 命令。
     fn cmd_publish(&self) -> Result<Vec<String>> {
         if let Some(custom) = as_command_list(self.cfg_field("publish")) {
             return Ok(custom);
         }
-        let version = shell::quote(self.ctx.version.as_deref().unwrap_or_default());
-        let zip_name = Path::new(WEB_ZIP).file_name().unwrap().to_string_lossy();
-        let zip_from_web_dir = format!("../{zip_name}");
-        let name = &self.pubspec_name;
-        Ok(vec![
-            format!(
-                "(cd {} && zip -rq {} .)",
-                shell::quote(WEB_DIR),
-                shell::quote(&zip_from_web_dir)
-            ),
-            format!(
-                "funpub upload {} flutter/{name}/apk --version {version} --repo-name {FUNPUB_REPO_NAME}",
-                shell::quote(APK_PATH)
-            ),
-            format!(
-                "funpub upload {} flutter/{name}/web --version {version} --repo-name {FUNPUB_REPO_NAME}",
-                shell::quote(WEB_ZIP)
-            ),
-        ])
+        Ok(vec![Self::zip_web_command()])
+    }
+
+    /// 默认将 `build/web` 打成 zip 后直接经 `funpub-core` 上传 apk 与 web 产物；
+    /// 若在 `pubspec.yaml` 中配置了自定义 `funbuild.publish`，则改为执行自定义命令。
+    fn publish(&self) -> Result<()> {
+        if let Some(custom) = as_command_list(self.cfg_field("publish")) {
+            let mut commands = self.fvm_path_prefix();
+            commands.extend(custom);
+            return shell::run_checked(&commands, self.ctx().cwd());
+        }
+
+        shell::run_checked(&[Self::zip_web_command()], self.ctx().cwd())?;
+
+        let cfg = ChannelConfig {
+            repo_name: Some(FUNPUB_REPO_NAME.to_string()),
+            ..ChannelConfig::default()
+        };
+        let publisher = create_publisher(FUNPUB_CHANNEL, cfg).map_err(|err| {
+            Error::publish(format!(
+                "初始化 funpub ({FUNPUB_CHANNEL}/{FUNPUB_REPO_NAME}) 失败: {err}"
+            ))
+        })?;
+        self.publish_artifacts_with(publisher.as_ref())
     }
 
     fn cmd_delete(&self) -> Result<Vec<String>> {
@@ -275,22 +338,135 @@ mod tests {
         assert_eq!(build.cmd_delete().unwrap(), vec!["flutter clean"]);
 
         let publish = build.cmd_publish().unwrap();
-        assert_eq!(publish[0], "(cd build/web && zip -rq ../web-release.zip .)");
-        assert!(
-            publish[1].contains("flutter/demo_app/apk"),
-            "{:?}",
-            publish[1]
+        assert_eq!(
+            publish,
+            vec!["(cd build/web && zip -rq ../web-release.zip .)"]
         );
-        assert!(publish[1].contains("--version 1.0.0"), "{:?}", publish[1]);
-        assert!(
-            publish[2].contains("flutter/demo_app/web"),
-            "{:?}",
-            publish[2]
+    }
+
+    #[test]
+    fn publish_artifacts_uploads_apk_and_web_via_funpub_core() {
+        use std::path::PathBuf;
+        use std::sync::Mutex;
+
+        use funpub_core::{DownloadTarget, PublishResult};
+
+        #[derive(Default)]
+        struct MockPublisher {
+            uploads: Mutex<Vec<(PathBuf, String, String)>>,
+        }
+
+        impl Publisher for MockPublisher {
+            fn upload_file(
+                &self,
+                filepath: &Path,
+                path: &str,
+                version: &str,
+                _options: &UploadOptions,
+            ) -> funpub_core::Result<PublishResult> {
+                self.uploads.lock().unwrap().push((
+                    filepath.to_path_buf(),
+                    path.to_string(),
+                    version.to_string(),
+                ));
+                Ok(PublishResult::new(path, version))
+            }
+
+            fn download_file(
+                &self,
+                _path: &str,
+                _version: &str,
+                _target: &DownloadTarget,
+            ) -> funpub_core::Result<PathBuf> {
+                unimplemented!()
+            }
+
+            fn exist(&self, _path: &str, _version: &str) -> funpub_core::Result<bool> {
+                unimplemented!()
+            }
+
+            fn get_download_url(
+                &self,
+                _path: &str,
+                _version: &str,
+                _expiration_ms: Option<u64>,
+            ) -> funpub_core::Result<String> {
+                unimplemented!()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        pubspec(dir.path(), FLUTTER_APP);
+        let apk = dir.path().join(APK_PATH);
+        let web_zip = dir.path().join(WEB_ZIP);
+        std::fs::create_dir_all(apk.parent().unwrap()).unwrap();
+        std::fs::write(&apk, b"fake-apk").unwrap();
+        std::fs::write(&web_zip, b"fake-web-zip").unwrap();
+
+        let build = FlutterBuild::detect(dir.path()).unwrap().unwrap();
+        let mock = MockPublisher::default();
+        build.publish_artifacts_with(&mock).unwrap();
+
+        let recorded = mock.uploads.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(
+            recorded[0],
+            (apk, "flutter/demo_app/apk".into(), "1.0.0".into())
         );
-        assert!(
-            publish.iter().all(|c| !c.contains("funpackage "))
-                || publish[1].contains("--repo-name funpackage")
+        assert_eq!(
+            recorded[1],
+            (web_zip, "flutter/demo_app/web".into(), "1.0.0".into())
         );
+    }
+
+    #[test]
+    fn publish_artifacts_fails_when_artifact_missing() {
+        use std::path::PathBuf;
+
+        use funpub_core::{DownloadTarget, PublishResult};
+
+        struct PanicPublisher;
+
+        impl Publisher for PanicPublisher {
+            fn upload_file(
+                &self,
+                _filepath: &Path,
+                _path: &str,
+                _version: &str,
+                _options: &UploadOptions,
+            ) -> funpub_core::Result<PublishResult> {
+                panic!("should fail before calling publisher");
+            }
+
+            fn download_file(
+                &self,
+                _path: &str,
+                _version: &str,
+                _target: &DownloadTarget,
+            ) -> funpub_core::Result<PathBuf> {
+                unimplemented!()
+            }
+
+            fn exist(&self, _path: &str, _version: &str) -> funpub_core::Result<bool> {
+                unimplemented!()
+            }
+
+            fn get_download_url(
+                &self,
+                _path: &str,
+                _version: &str,
+                _expiration_ms: Option<u64>,
+            ) -> funpub_core::Result<String> {
+                unimplemented!()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        pubspec(dir.path(), FLUTTER_APP);
+        let build = FlutterBuild::detect(dir.path()).unwrap().unwrap();
+        let err = build.publish_artifacts_with(&PanicPublisher).unwrap_err();
+        assert!(matches!(err, Error::Publish(_)), "{err}");
+        assert!(err.to_string().contains("待上传产物不存在"), "{err}");
     }
 
     #[test]
