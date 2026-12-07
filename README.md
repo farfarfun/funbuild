@@ -25,7 +25,7 @@
 
 | 优先级 | 构建类型 | 判定条件 | 适用项目 |
 | --- | --- | --- | --- |
-| 1 | `SubmoduleWorkspaceBuild` | 根目录同时存在 `apps/` 目录与 `scripts/funbuild.toml` | `<product>-dev` 编排仓库：`apps/` 下每个 app 是独立仓库的 git submodule，仓库自身没有可构建产物，见下方专节 |
+| 1 | `SubmoduleWorkspaceBuild` | 根目录存在 `scripts/funbuild.toml` 且至少一个 `app-dirs` 目录存在（缺省 `apps/`） | `<product>-dev` 编排仓库：`apps/`（或 `app-dirs` 指定的目录）下每个模块是独立仓库的 git submodule，仓库自身没有可构建产物，见下方专节 |
 | 2 | `UvNpmHybridBuild` | 同时满足 `UVBuild` 与 `NpmFrontendBuild` 的判定条件 | 同一仓库里既是 UV 管理的 Python 包、又带前端 `package.json` 的混合项目（一条命令串联两侧构建/安装/发布） |
 | 3 | `MaturinBuild` | 满足 `UVBuild` 的条件，且 `build-system.build-backend` 以 `maturin` 开头或存在 `[tool.maturin]` | Rust + Python 混合项目：版本号同时写进 `pyproject.toml` 和 `Cargo.toml`，按 Python backend 构建 wheel，由 tag 触发的 workflow 发布 |
 | 4 | `UVBuild` | 根目录存在 `pyproject.toml` 且含 `[project]` 段 | 使用 `uv` / PEP 621 标准 `pyproject.toml` 的现代 Python 包（含 `extbuild/`、`exts/` 子包） |
@@ -44,15 +44,17 @@
 ```toml
 # scripts/funbuild.toml
 version = "1.0.0"
+app-dirs = ["apps", "packages", "clients"]  # 可选：要扫描子模块的父目录列表，缺省 ["apps"]
 packages = ["funtrack"]   # 可选：这些依赖在每个 app 构建前会被升级到最新版
-exclude-apps = ["demo"]   # 可选：跳过 apps/demo 的构建和发布
+exclude-apps = ["demo"]   # 可选：跳过指定应用的构建和发布
 build-order = ["shared-sdk", "backend", "frontend"]  # 可选：按顺序发布
 ```
 
-发布范围仅限 `.gitmodules` 中登记的 `apps/<name>` 直接子模块；`libs/`、`tools/` 等其他目录不会参与。未初始化的子模块和嵌套工作区（自身同时有 `apps/` 与 `scripts/setup.sh`）会跳过，并显示原因。
+默认发布范围是 `.gitmodules` 中登记的 `apps/<name>` 直接子模块；通过 `app-dirs` 可按需扩展到 `packages/`、`clients/` 等目录，未列出的目录（如 `libs/`、`tools/`）不会参与。未初始化的子模块和嵌套工作区（自身同时有 `apps/` 与 `scripts/setup.sh`，或有 `scripts/funbuild.toml`）会跳过，并显示原因。
 
 | 配置 / 参数 | 行为 |
 | --- | --- |
+| `app-dirs` | 要扫描直接子模块的相对目录列表。省略时默认为 `["apps"]`；不可为空数组，且不同 `app-dirs` 下的子模块目录名不能重名。 |
 | `exclude-apps` | 永久排除的应用目录名。省略或 `[]` 表示不排除；被排除的应用不会执行切分支、拉取、依赖升级、构建或发布。 |
 | `build-order` | 列出的应用优先按此顺序执行，剩余应用按目录名排序。省略或 `[]` 时全部按目录名排序；重复名称只执行一次，排除项始终优先。 |
 | `--apps backend,frontend` | 本次只发布选中的应用，仍遵守 `exclude-apps` 和 `build-order`，不会自动补选依赖它们所需的其他应用。 |

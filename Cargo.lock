@@ -705,7 +705,7 @@ dependencies = [
 
 [[package]]
 name = "funbuild"
-version = "1.6.110"
+version = "1.6.111"
 dependencies = [
  "clap",
  "env_logger",

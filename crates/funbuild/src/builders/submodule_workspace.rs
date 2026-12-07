@@ -8,7 +8,8 @@ use crate::util::normalize_package_name;
 use crate::version::{next_version, parse_version, strip_v_prefix};
 use crate::{commit, git, shell};
 
-/// `<product>-dev` 编排仓库：`apps/` 下每个 app 是独立仓库的 git submodule。
+/// `<product>-dev` 编排仓库：默认扫描 `apps/`（可通过 `scripts/funbuild.toml` 的
+/// `app-dirs` 扩展为如 `["apps", "packages", "clients"]`）下的直接 git submodule。
 ///
 /// 仓库自身没有可构建产物，`scripts/funbuild.toml` 里的 version 是分发给所有 app 的
 /// 共享版本。build() 因此完全不走命令管线，而是逐个 app 转发
@@ -19,15 +20,15 @@ pub struct SubmoduleWorkspaceBuild {
 
 struct WorkspacePlan {
     version: String,
-    apps: Vec<String>,
-    skipped: Vec<(PathBuf, &'static str)>,
+    apps: Vec<PathBuf>,
+    skipped: Vec<(PathBuf, String)>,
 }
 
 impl WorkspacePlan {
     fn print(&self) {
         println!("工作区发布计划，目标版本 {}", self.version);
         for (index, app) in self.apps.iter().enumerate() {
-            println!("  {}. apps/{app}", index + 1);
+            println!("  {}. {}", index + 1, app.display());
         }
         for (path, reason) in &self.skipped {
             println!("  跳过 {}: {reason}", path.display());
@@ -37,17 +38,17 @@ impl WorkspacePlan {
         }
     }
 
-    fn summary(&self, completed: usize, failed: Option<&str>) {
+    fn summary(&self, completed: usize, failed: Option<&Path>) {
         println!("工作区发布结果，目标版本 {}", self.version);
         for (index, app) in self.apps.iter().enumerate() {
             let status = if index < completed {
                 "成功"
-            } else if failed == Some(app.as_str()) {
+            } else if failed == Some(app.as_path()) {
                 "失败（可能已部分发布，请检查该应用日志）"
             } else {
                 "未执行"
             };
-            println!("  apps/{app}: {status}");
+            println!("  {}: {status}", app.display());
         }
         for (path, reason) in &self.skipped {
             println!("  {}: 跳过（{reason}）", path.display());
@@ -59,14 +60,15 @@ impl SubmoduleWorkspaceBuild {
     const CONFIG: &'static str = "scripts/funbuild.toml";
 
     pub fn detect(repo_path: &Path) -> Result<Option<Self>> {
-        if !repo_path.join("apps").is_dir() {
-            return Ok(None);
-        }
         let config = repo_path.join(Self::CONFIG);
         if !config.is_file() {
             return Ok(None);
         }
         let doc = toml_manifest::load(&config)?;
+        let dirs = Self::app_dirs(&doc)?;
+        if !dirs.iter().any(|dir| repo_path.join(dir).is_dir()) {
+            return Ok(None);
+        }
 
         let mut ctx = RepoContext::new(repo_path.to_path_buf());
         match doc.get("version") {
@@ -93,6 +95,54 @@ impl SubmoduleWorkspaceBuild {
 
     fn config_path(&self) -> PathBuf {
         self.ctx.repo_path.join(Self::CONFIG)
+    }
+
+    fn app_dirs(doc: &toml_edit::DocumentMut) -> Result<Vec<PathBuf>> {
+        let Some(item) = doc.get("app-dirs") else {
+            return Ok(vec![PathBuf::from("apps")]);
+        };
+        let invalid = || {
+            Error::invalid(format!(
+                "{}: app-dirs must be a non-empty array of relative directory paths (e.g. [\"apps\", \"clients\"])",
+                Self::CONFIG
+            ))
+        };
+        let dirs = item.as_array().ok_or_else(invalid)?;
+        if dirs.is_empty() {
+            return Err(invalid());
+        }
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::with_capacity(dirs.len());
+        for entry in dirs.iter() {
+            let raw = entry.as_str().ok_or_else(invalid)?;
+            if raw.is_empty()
+                || raw != raw.trim()
+                || raw.starts_with('/')
+                || raw.ends_with('/')
+                || raw.contains('\\')
+            {
+                return Err(invalid());
+            }
+            let segments: Vec<&str> = raw.split('/').collect();
+            if segments
+                .iter()
+                .any(|seg| seg.is_empty() || *seg == "." || *seg == "..")
+            {
+                return Err(invalid());
+            }
+            let normalized = PathBuf::from(raw);
+            if seen.insert(normalized.clone()) {
+                out.push(normalized);
+            }
+        }
+        Ok(out)
+    }
+
+    fn format_app_dirs(dirs: &[PathBuf]) -> String {
+        dirs.iter()
+            .map(|dir| format!("{}/", dir.display()))
+            .collect::<Vec<_>>()
+            .join("、")
     }
 
     fn app_names(doc: &toml_edit::DocumentMut, key: &str) -> Result<Vec<String>> {
@@ -123,25 +173,42 @@ impl SubmoduleWorkspaceBuild {
 
     fn release_plan(&self, target: Option<&str>, selected: &[String]) -> Result<WorkspacePlan> {
         let doc = toml_manifest::load(self.config_path())?;
+        let app_dirs = Self::app_dirs(&doc)?;
         let excluded = Self::app_names(&doc, "exclude-apps")?;
         let order = Self::app_names(&doc, "build-order")?;
         let mut paths = git::configured_submodule_paths(&self.ctx.repo_path)?;
         paths.sort();
         paths.dedup();
-        let known: BTreeSet<_> = paths
-            .iter()
-            .filter(|path| path.parent() == Some(Path::new("apps")))
-            .filter_map(|path| path.file_name().and_then(|name| name.to_str()))
-            .collect();
+        let in_scope = |path: &Path| {
+            path.parent()
+                .is_some_and(|parent| app_dirs.iter().any(|dir| dir.as_path() == parent))
+        };
+        let mut known_by_name: BTreeMap<String, PathBuf> = BTreeMap::new();
+        for path in &paths {
+            if !in_scope(path) {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if let Some(existing) = known_by_name.insert(name.to_string(), path.clone()) {
+                return Err(Error::invalid(format!(
+                    "duplicate app name {name:?} found in both {} and {}; app directory names across app-dirs must be unique",
+                    existing.display(),
+                    path.display()
+                )));
+            }
+        }
+        let dirs_label = Self::format_app_dirs(&app_dirs);
         for (key, names) in [
             ("exclude-apps", excluded.as_slice()),
             ("build-order", order.as_slice()),
             ("--apps", selected),
         ] {
             for name in names {
-                if !known.contains(name.as_str()) {
+                if !known_by_name.contains_key(name.as_str()) {
                     return Err(Error::invalid(format!(
-                        "{key}: unknown app {name:?}; expected a direct apps/<name> submodule in .gitmodules"
+                        "{key}: unknown app {name:?}; expected a direct submodule under {dirs_label} in .gitmodules"
                     )));
                 }
             }
@@ -159,45 +226,47 @@ impl SubmoduleWorkspaceBuild {
             apps: Vec::new(),
             skipped: Vec::new(),
         };
+        let out_of_scope_reason = format!("不在 {dirs_label} 直接子目录中");
         for path in paths {
             let absolute = self.ctx.repo_path.join(&path);
             let name = path
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or("");
-            let reason = if path.parent() != Some(Path::new("apps")) || name.is_empty() {
-                Some("不在 apps/ 直接子目录中")
+            let reason = if !in_scope(&path) || name.is_empty() {
+                Some(out_of_scope_reason.clone())
             } else if excluded.iter().any(|app| app == name) {
-                Some("exclude-apps")
+                Some("exclude-apps".to_string())
             } else if !selected.is_empty() && !selected.iter().any(|app| app == name) {
-                Some("未被 --apps 选中")
+                Some("未被 --apps 选中".to_string())
             } else if !absolute.join(".git").exists() {
-                Some("子模块未初始化")
+                Some("子模块未初始化".to_string())
             } else if Self::is_nested_workspace(&absolute) {
-                Some("嵌套工作区")
+                Some("嵌套工作区".to_string())
             } else {
                 None
             };
             if let Some(reason) = reason {
                 plan.skipped.push((path, reason));
             } else {
-                plan.apps.push(name.to_string());
+                plan.apps.push(path);
             }
         }
         plan.apps.sort_by(|a, b| {
-            let rank = |name: &str| {
+            let rank = |p: &Path| {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 order
                     .iter()
                     .position(|app| app == name)
                     .unwrap_or(usize::MAX)
             };
-            (rank(a), a).cmp(&(rank(b), b))
+            (rank(a), a.as_os_str()).cmp(&(rank(b), b.as_os_str()))
         });
         Ok(plan)
     }
 
-    fn build_app(&self, name: &str, version: &str, message: Option<&str>) -> Result<()> {
-        let path = self.ctx.repo_path.join("apps").join(name);
+    fn build_app(&self, rel_path: &Path, version: &str, message: Option<&str>) -> Result<()> {
+        let path = self.ctx.repo_path.join(rel_path);
         log::info!("build {} with shared version {version}", path.display());
         Self::switch_to_tracked_branch(&path)?;
         shell::run_checked(
@@ -400,10 +469,11 @@ impl SubmoduleWorkspaceBuild {
         Ok(())
     }
 
-    /// 结构性判断，不看名字：自己也有 apps/ + scripts/setup.sh 的 submodule 是嵌套
-    /// 工作区，递归发布是它自己的事。
+    /// 结构性判断，不看名字：自己也有 apps/ + scripts/setup.sh 或 scripts/funbuild.toml 的
+    /// submodule 是嵌套工作区，递归发布是它自己的事。
     fn is_nested_workspace(path: &Path) -> bool {
-        path.join("apps").is_dir() && path.join("scripts/setup.sh").is_file()
+        (path.join("apps").is_dir() && path.join("scripts/setup.sh").is_file())
+            || path.join(Self::CONFIG).is_file()
     }
 
     /// submodule 常年处于 detached HEAD，此时子进程里的 git pull/push 都没有可用的
@@ -503,7 +573,7 @@ impl Builder for SubmoduleWorkspaceBuild {
         }
         for (index, app) in plan.apps.iter().enumerate() {
             if let Err(error) = self.build_app(app, &plan.version, message) {
-                plan.summary(index, Some(app));
+                plan.summary(index, Some(app.as_path()));
                 return Err(error);
             }
         }
@@ -734,5 +804,63 @@ mod tests {
         )
         .unwrap();
         build.upgrade_pinned_packages(&app).unwrap();
+    }
+
+    #[test]
+    fn app_dirs_defaults_to_apps_and_validates_entries() {
+        let empty_doc = "version = \"1.0.0\"\n".parse().unwrap();
+        assert_eq!(
+            SubmoduleWorkspaceBuild::app_dirs(&empty_doc).unwrap(),
+            vec![PathBuf::from("apps")]
+        );
+
+        let multi_doc = "app-dirs = [\"apps\", \"packages\", \"clients\", \"apps\"]\n"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            SubmoduleWorkspaceBuild::app_dirs(&multi_doc).unwrap(),
+            vec![
+                PathBuf::from("apps"),
+                PathBuf::from("packages"),
+                PathBuf::from("clients"),
+            ]
+        );
+
+        for invalid in [
+            "app-dirs = []\n",
+            "app-dirs = \"clients\"\n",
+            "app-dirs = [123]\n",
+            "app-dirs = [\"\"]\n",
+            "app-dirs = [\" \"]\n",
+            "app-dirs = [\".\"]\n",
+            "app-dirs = [\"..\"]\n",
+            "app-dirs = [\"/clients\"]\n",
+            "app-dirs = [\"clients/\"]\n",
+            "app-dirs = [\"a/../b\"]\n",
+            "app-dirs = [\"a\\\\b\"]\n",
+            "app-dirs = [\"a//b\"]\n",
+        ] {
+            let doc = invalid.parse().unwrap();
+            assert!(
+                SubmoduleWorkspaceBuild::app_dirs(&doc).is_err(),
+                "expected error for {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn detect_supports_custom_app_dirs_without_apps_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("clients")).unwrap();
+        std::fs::create_dir_all(dir.path().join("scripts")).unwrap();
+        std::fs::write(
+            dir.path().join("scripts/funbuild.toml"),
+            "version = \"1.0.0\"\napp-dirs = [\"clients\", \"packages\"]\n",
+        )
+        .unwrap();
+        let build = SubmoduleWorkspaceBuild::detect(dir.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(build.ctx().version.as_deref(), Some("1.0.0"));
     }
 }

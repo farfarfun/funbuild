@@ -388,3 +388,58 @@ fn workspace_flags_are_rejected_by_other_builders_without_changes() {
         );
     }
 }
+
+#[test]
+fn custom_app_dirs_builds_submodules_across_apps_packages_and_clients() {
+    let workspace = Workspace::new(
+        &[
+            "apps/api",
+            "packages/core",
+            "clients/web",
+            "clients/android",
+            "tools/helper",
+        ],
+        "version = \"1.0.0\"\napp-dirs = [\"apps\", \"packages\", \"clients\"]\nexclude-apps = [\"android\"]\nbuild-order = [\"core\", \"api\", \"web\"]\n",
+    );
+    let preview = workspace.run(&["build", "--dry-run"]);
+    let preview_text = output_text(&preview);
+    assert!(preview.status.success(), "{preview_text}");
+    assert!(
+        preview_text.contains("1. packages/core\n  2. apps/api\n  3. clients/web"),
+        "{preview_text}"
+    );
+    assert!(
+        preview_text.contains("跳过 clients/android: exclude-apps"),
+        "{preview_text}"
+    );
+    assert!(
+        preview_text.contains("跳过 tools/helper: 不在 apps/、packages/、clients/ 直接子目录中"),
+        "{preview_text}"
+    );
+
+    let output = workspace.run(&["build", "chore: multi-dir release"]);
+    let text = output_text(&output);
+    assert!(output.status.success(), "{text}");
+    for released in ["packages/core", "apps/api", "clients/web"] {
+        assert_eq!(workspace.version(released), "1.0.1\n", "{released}");
+        assert_eq!(git(&workspace.root.join(released), &["tag"]), "v1.0.1");
+        assert!(text.contains(&format!("{released}: 成功")), "{text}");
+    }
+    for untouched in ["clients/android", "tools/helper"] {
+        assert_eq!(workspace.version(untouched), "1.0.0\n", "{untouched}");
+        assert!(git(&workspace.root.join(untouched), &["tag"]).is_empty());
+    }
+    assert_eq!(git(&workspace.root, &["tag"]), "v1.0.1");
+}
+
+#[test]
+fn duplicate_app_name_across_app_dirs_fails_cleanly() {
+    let workspace = Workspace::new(
+        &["apps/demo", "clients/demo"],
+        "version = \"1.0.0\"\napp-dirs = [\"apps\", \"clients\"]\n",
+    );
+    let output = workspace.run(&["build", "--dry-run"]);
+    let text = output_text(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("duplicate app name"), "{text}");
+}
